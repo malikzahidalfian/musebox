@@ -34,6 +34,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class BrowserActivity : AppCompatActivity() {
@@ -42,6 +44,7 @@ class BrowserActivity : AppCompatActivity() {
     private lateinit var repo: ProfileRepository
 
     private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private val activeBlobSessions = ConcurrentHashMap<String, BlobSession>()
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var desktopMode = false
@@ -49,6 +52,13 @@ class BrowserActivity : AppCompatActivity() {
     private var domainGuardEnabled = true
     private var allowedDomains: List<String> = emptyList()
     private var startUrl: String = "https://muse.ai/"
+
+    private data class BlobSession(
+        val fileName: String,
+        val mimeType: String,
+        val tempFile: File,
+        val output: FileOutputStream
+    )
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -130,7 +140,7 @@ class BrowserActivity : AppCompatActivity() {
         mobileUserAgent = ws.userAgentString.replace("; wv)", ")")
         ws.userAgentString = mobileUserAgent
 
-        // Bridge untuk menyimpan file unduhan berjenis blob: / data: ke Galeri atau Download
+        // Bridge untuk menyimpan file unduhan berjenis blob: / data: secara bertahap (chunked)
         webView.addJavascriptInterface(DownloadBridge(), "MuseBoxDownloader")
 
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
@@ -243,46 +253,94 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     /**
-     * Tunda revokeObjectURL agar blob: URL tidak keburu dihapus sebelum WebView selesai membacanya,
-     * serta tangkap klik link <a download> pada aplikasi web modern.
+     * Tangkap semua pola download web modern:
+     * 1. Tunda URL.revokeObjectURL agar blob tidak keburu hilang.
+     * 2. Hook HTMLAnchorElement.prototype.click (termasuk elemen <a> yang tidak di-append ke DOM).
+     * 3. Kirim blob ke Android secara bertahap (chunked) agar video besar tidak gagal.
      */
     private fun injectDownloadHelper(view: WebView?) {
         val script = """
             (function() {
-              if (window.__museboxDlHooked) return;
-              window.__museboxDlHooked = true;
+              if (window.__museboxDlHookedV2) return;
+              window.__museboxDlHookedV2 = true;
+
+              window.__museboxSendBlob = function(blobUrl, fileName, fallbackMime) {
+                if (!window.MuseBoxDownloader) return;
+                fetch(blobUrl)
+                  .then(function(r) { return r.blob(); })
+                  .then(function(blob) {
+                    var mime = blob.type || fallbackMime || '';
+                    var sid = 'dl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+                    window.MuseBoxDownloader.beginDownload(sid, fileName || '', mime);
+
+                    var chunkSize = 384 * 1024;
+                    var offset = 0;
+
+                    function nextChunk() {
+                      if (offset >= blob.size) {
+                        window.MuseBoxDownloader.finishDownload(sid);
+                        return;
+                      }
+                      var slice = blob.slice(offset, offset + chunkSize);
+                      var reader = new FileReader();
+                      reader.onloadend = function() {
+                        if (reader.result) {
+                          var s = String(reader.result);
+                          var idx = s.indexOf(',');
+                          var b64 = idx >= 0 ? s.slice(idx + 1) : s;
+                          window.MuseBoxDownloader.appendChunk(sid, b64);
+                        }
+                        offset += chunkSize;
+                        nextChunk();
+                      };
+                      reader.onerror = function() {
+                        window.MuseBoxDownloader.abortDownload(sid, 'Gagal membaca potongan file');
+                      };
+                      reader.readAsDataURL(slice);
+                    }
+                    nextChunk();
+                  })
+                  .catch(function() {
+                    window.MuseBoxDownloader.onError('Gagal mengambil data blob untuk diunduh');
+                  });
+              };
 
               var origRevoke = URL.revokeObjectURL;
               if (origRevoke) {
                 URL.revokeObjectURL = function(u) {
                   setTimeout(function() {
                     try { origRevoke.call(URL, u); } catch (e) {}
-                  }, 15000);
+                  }, 30000);
                 };
               }
+
+              var origClick = HTMLAnchorElement.prototype.click;
+              HTMLAnchorElement.prototype.click = function() {
+                try {
+                  var href = this.href || '';
+                  var isDl = this.hasAttribute('download');
+                  if (href.indexOf('blob:') === 0) {
+                    window.__museboxSendBlob(href, this.getAttribute('download') || '', '');
+                    return;
+                  }
+                  if (isDl && href.indexOf('data:') === 0 && window.MuseBoxDownloader) {
+                    window.MuseBoxDownloader.saveBase64(href, this.getAttribute('download') || '', '');
+                    return;
+                  }
+                } catch (e) {}
+                return origClick.apply(this, arguments);
+              };
 
               document.addEventListener('click', function(ev) {
                 var el = ev.target;
                 while (el && el.tagName !== 'A') el = el.parentElement;
                 if (!el || !el.href) return;
-                if (el.hasAttribute('download') && (el.href.indexOf('blob:') === 0 || el.href.indexOf('data:') === 0)) {
-                  var fname = el.getAttribute('download') || '';
-                  if (el.href.indexOf('data:') === 0 && window.MuseBoxDownloader) {
-                    ev.preventDefault();
-                    window.MuseBoxDownloader.saveBase64(el.href, fname, '');
-                  } else if (el.href.indexOf('blob:') === 0 && window.MuseBoxDownloader) {
-                    ev.preventDefault();
-                    fetch(el.href)
-                      .then(function(r) { return r.blob(); })
-                      .then(function(b) {
-                        var rd = new FileReader();
-                        rd.onloadend = function() {
-                          if (rd.result) window.MuseBoxDownloader.saveBase64(rd.result, fname, b.type || '');
-                        };
-                        rd.readAsDataURL(b);
-                      })
-                      .catch(function() {});
-                  }
+                if (el.href.indexOf('blob:') === 0) {
+                  ev.preventDefault();
+                  window.__museboxSendBlob(el.href, el.getAttribute('download') || '', '');
+                } else if (el.hasAttribute('download') && el.href.indexOf('data:') === 0 && window.MuseBoxDownloader) {
+                  ev.preventDefault();
+                  window.MuseBoxDownloader.saveBase64(el.href, el.getAttribute('download') || '', '');
                 }
               }, true);
             })();
@@ -316,10 +374,7 @@ class BrowserActivity : AppCompatActivity() {
         mimeType: String?
     ) {
         val guessedMime = resolveMimeType(url, contentDisposition, mimeType)
-        val fileName = sanitizeFileName(
-            URLUtil.guessFileName(url, contentDisposition, guessedMime),
-            guessedMime
-        )
+        val fileName = URLUtil.guessFileName(url, contentDisposition, guessedMime)
 
         if (url.startsWith("data:")) {
             saveDataUrlToDevice(url, fileName, guessedMime)
@@ -330,52 +385,31 @@ class BrowserActivity : AppCompatActivity() {
             val safeUrl = url.replace("\\", "\\\\").replace("'", "\\'")
             val safeName = fileName.replace("\\", "\\\\").replace("'", "\\'")
             val safeMime = guessedMime.replace("'", "")
-            val js = """
-                (function() {
-                  fetch('$safeUrl')
-                    .then(function(r) { return r.blob(); })
-                    .then(function(blob) {
-                      var reader = new FileReader();
-                      reader.onloadend = function() {
-                        if (window.MuseBoxDownloader && reader.result) {
-                          window.MuseBoxDownloader.saveBase64(reader.result, '$safeName', blob.type || '$safeMime');
-                        }
-                      };
-                      reader.readAsDataURL(blob);
-                    })
-                    .catch(function() {
-                      if (window.MuseBoxDownloader) {
-                        window.MuseBoxDownloader.onError('Gagal membaca file blob untuk diunduh');
-                      }
-                    });
-                })();
-            """.trimIndent()
-            binding.webView.evaluateJavascript(js, null)
+            binding.webView.evaluateJavascript(
+                "if (window.__museboxSendBlob) { window.__museboxSendBlob('$safeUrl', '$safeName', '$safeMime'); }",
+                null
+            )
             return
         }
 
-        // Unduh langsung di background thread lalu simpan via MediaStore (dijamin muncul di Galeri!)
         val cookies = getProfileCookies(url)
         val referer = binding.webView.url
-        Toast.makeText(this, "Mengunduh $fileName...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Mengunduh file...", Toast.LENGTH_SHORT).show()
 
         downloadExecutor.execute {
             try {
                 val downloaded = downloadHttpBytes(url, userAgent, cookies, referer)
-                val finalMime = resolveMimeType(
+                val headerMime = resolveMimeType(
                     downloaded.finalUrl,
                     downloaded.contentDisposition ?: contentDisposition,
                     downloaded.contentType ?: guessedMime
                 )
-                val finalName = sanitizeFileName(
-                    URLUtil.guessFileName(
-                        downloaded.finalUrl,
-                        downloaded.contentDisposition ?: contentDisposition,
-                        finalMime
-                    ),
-                    finalMime
+                val rawName = URLUtil.guessFileName(
+                    downloaded.finalUrl,
+                    downloaded.contentDisposition ?: contentDisposition,
+                    headerMime
                 )
-                saveBytesToPublicMedia(downloaded.bytes, finalName, finalMime)
+                saveBytesToPublicMedia(downloaded.bytes, rawName, headerMime)
             } catch (e: Exception) {
                 runOnUiThread {
                     Toast.makeText(
@@ -408,7 +442,7 @@ class BrowserActivity : AppCompatActivity() {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 20000
-                readTimeout = 60000
+                readTimeout = 90000
                 requestMethod = "GET"
                 if (userAgent.isNotBlank()) setRequestProperty("User-Agent", userAgent)
                 if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
@@ -453,52 +487,144 @@ class BrowserActivity : AppCompatActivity() {
         throw IllegalStateException("Terlalu banyak redirect")
     }
 
-    private fun saveDataUrlToDevice(dataUrl: String, fileName: String, fallbackMime: String) {
-        try {
-            val commaIdx = dataUrl.indexOf(',')
-            if (commaIdx <= 0) {
-                Toast.makeText(this, "Format data unduhan tidak valid", Toast.LENGTH_SHORT).show()
-                return
+    /**
+     * Deteksi MIME asli dari magic bytes file (agar video MP4/WebM dan gambar JPG/PNG/WebP
+     * tetap terdeteksi benar walaupun server mengirim application/octet-stream).
+     */
+    private fun detectMimeFromBytes(bytes: ByteArray, fallbackMime: String): String {
+        if (bytes.size >= 12) {
+            // MP4 / MOV: ....ftyp
+            if (bytes[4] == 'f'.code.toByte() &&
+                bytes[5] == 't'.code.toByte() &&
+                bytes[6] == 'y'.code.toByte() &&
+                bytes[7] == 'p'.code.toByte()
+            ) {
+                return "video/mp4"
             }
-            val header = dataUrl.substring(0, commaIdx)
-            val base64Part = dataUrl.substring(commaIdx + 1)
-            val detectedMime = Regex("data:([^;]+)").find(header)?.groupValues?.get(1) ?: fallbackMime
-            val bytes = Base64.decode(base64Part, Base64.DEFAULT)
-            val finalName = sanitizeFileName(fileName, detectedMime)
+            // WebM / Matroska: 1A 45 DF A3
+            if (bytes[0] == 0x1A.toByte() &&
+                bytes[1] == 0x45.toByte() &&
+                bytes[2] == 0xDF.toByte() &&
+                bytes[3] == 0xA3.toByte()
+            ) {
+                return "video/webm"
+            }
+            // PNG: 89 50 4E 47
+            if (bytes[0] == 0x89.toByte() &&
+                bytes[1] == 0x50.toByte() &&
+                bytes[2] == 0x4E.toByte() &&
+                bytes[3] == 0x47.toByte()
+            ) {
+                return "image/png"
+            }
+            // JPEG: FF D8 FF
+            if (bytes[0] == 0xFF.toByte() &&
+                bytes[1] == 0xD8.toByte() &&
+                bytes[2] == 0xFF.toByte()
+            ) {
+                return "image/jpeg"
+            }
+            // WebP: RIFF....WEBP
+            if (bytes[0] == 'R'.code.toByte() &&
+                bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() &&
+                bytes[3] == 'F'.code.toByte() &&
+                bytes[8] == 'W'.code.toByte() &&
+                bytes[9] == 'E'.code.toByte() &&
+                bytes[10] == 'B'.code.toByte() &&
+                bytes[11] == 'P'.code.toByte()
+            ) {
+                return "image/webp"
+            }
+            // GIF87a / GIF89a
+            if (bytes[0] == 'G'.code.toByte() &&
+                bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte()
+            ) {
+                return "image/gif"
+            }
+        }
+        return fallbackMime.ifBlank { "application/octet-stream" }
+    }
 
-            downloadExecutor.execute {
-                try {
-                    saveBytesToPublicMedia(bytes, finalName, detectedMime)
-                } catch (e: Exception) {
+    private fun isHtmlPayload(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        val sample = String(bytes, 0, minOf(bytes.size, 256), Charsets.UTF_8).trimStart().lowercase()
+        return sample.startsWith("<!doctype html") || sample.startsWith("<html")
+    }
+
+    private fun saveDataUrlToDevice(dataUrl: String, fileName: String, fallbackMime: String) {
+        downloadExecutor.execute {
+            try {
+                val commaIdx = dataUrl.indexOf(',')
+                if (commaIdx <= 0) {
                     runOnUiThread {
-                        Toast.makeText(this, "Gagal menyimpan file: ${e.message}", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "Format data unduhan tidak valid", Toast.LENGTH_SHORT).show()
                     }
+                    return@execute
+                }
+                val header = dataUrl.substring(0, commaIdx)
+                val base64Part = dataUrl.substring(commaIdx + 1)
+                val detectedMime = Regex("data:([^;]+)").find(header)?.groupValues?.get(1) ?: fallbackMime
+                val bytes = Base64.decode(base64Part, Base64.DEFAULT)
+                saveBytesToPublicMedia(bytes, fileName, detectedMime)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Gagal menyimpan file: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
-        } catch (e: Exception) {
-            Toast.makeText(this, "Gagal menyimpan file: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun saveBytesToPublicMedia(bytes: ByteArray, fileName: String, mimeType: String) {
+    private fun saveBytesToPublicMedia(bytes: ByteArray, rawFileName: String, initialMime: String) {
+        if (bytes.isEmpty()) {
+            runOnUiThread {
+                Toast.makeText(this, "Unduhan gagal: file kosong (0 byte)", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        if (isHtmlPayload(bytes)) {
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    "Unduhan gagal: server mengembalikan halaman web bukan file video/gambar",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
+
+        val mimeType = detectMimeFromBytes(bytes, initialMime)
+        val fileName = sanitizeFileName(rawFileName, mimeType)
         val isImage = mimeType.startsWith("image/")
         val isVideo = mimeType.startsWith("video/")
+        val sizeText = formatFileSize(bytes.size.toLong())
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val nowMs = System.currentTimeMillis()
+            val nowSec = nowMs / 1000L
+
             val collection = when {
                 isImage -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
                 isVideo -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                 else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
             }
+            // DCIM/MuseBox paling konsisten muncul langsung di Galeri semua merk HP Android
             val relPath = when {
-                isImage -> "${Environment.DIRECTORY_PICTURES}/MuseBox"
-                isVideo -> "${Environment.DIRECTORY_MOVIES}/MuseBox"
+                isImage || isVideo -> "${Environment.DIRECTORY_DCIM}/MuseBox"
                 else -> "${Environment.DIRECTORY_DOWNLOADS}/MuseBox"
             }
+
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(MediaStore.MediaColumns.DATE_ADDED, nowSec)
+                put(MediaStore.MediaColumns.DATE_MODIFIED, nowSec)
+                put(MediaStore.MediaColumns.SIZE, bytes.size)
+                if (isImage || isVideo) {
+                    put(MediaStore.MediaColumns.DATE_TAKEN, nowMs)
+                }
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
 
@@ -506,24 +632,29 @@ class BrowserActivity : AppCompatActivity() {
             if (uri != null) {
                 contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(bytes)
+                    out.flush()
                 }
-                values.clear()
-                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                contentResolver.update(uri, values, null, null)
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, doneValues, null, null)
 
-                val destLabel = if (isImage || isVideo) "Galeri (album MuseBox)" else "Download/MuseBox"
+                val destLabel = if (isImage || isVideo) "Galeri (DCIM/MuseBox)" else "Download/MuseBox"
                 runOnUiThread {
-                    Toast.makeText(this, "Tersimpan di $destLabel: $fileName", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this,
+                        "Tersimpan di $destLabel: $fileName ($sizeText)",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             } else {
                 runOnUiThread {
-                    Toast.makeText(this, "Gagal membuat file tujuan", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Gagal membuat file tujuan di penyimpanan", Toast.LENGTH_LONG).show()
                 }
             }
         } else {
             val baseDir = when {
-                isImage -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-                isVideo -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                isImage || isVideo -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
                 else -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             }
             val folder = File(baseDir, "MuseBox")
@@ -532,10 +663,22 @@ class BrowserActivity : AppCompatActivity() {
             FileOutputStream(outFile).use { it.write(bytes) }
             MediaScannerConnection.scanFile(this, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
 
-            val destLabel = if (isImage || isVideo) "Galeri (album MuseBox)" else "Download/MuseBox"
+            val destLabel = if (isImage || isVideo) "Galeri (DCIM/MuseBox)" else "Download/MuseBox"
             runOnUiThread {
-                Toast.makeText(this, "Tersimpan di $destLabel: $fileName", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this,
+                    "Tersimpan di $destLabel: $fileName ($sizeText)",
+                    Toast.LENGTH_LONG
+                ).show()
             }
+        }
+    }
+
+    private fun formatFileSize(bytes: Long): String {
+        return when {
+            bytes >= 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+            bytes >= 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+            else -> "$bytes B"
         }
     }
 
@@ -553,10 +696,29 @@ class BrowserActivity : AppCompatActivity() {
         val cleaned = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank {
             "muse_${System.currentTimeMillis()}"
         }
-        if (cleaned.contains(".") && !cleaned.endsWith(".bin")) return cleaned
-        val base = cleaned.removeSuffix(".bin")
-        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
-        return if (!ext.isNullOrBlank()) "$base.$ext" else cleaned
+        val base = cleaned
+            .removeSuffix(".bin")
+            .removeSuffix(".tmp")
+            .ifBlank { "muse_${System.currentTimeMillis()}" }
+
+        val desiredExt = when (mimeType) {
+            "video/mp4" -> "mp4"
+            "video/webm" -> "webm"
+            "image/jpeg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+        }
+
+        if (!desiredExt.isNullOrBlank()) {
+            val currentExt = base.substringAfterLast('.', "").lowercase()
+            if (currentExt != desiredExt && !(desiredExt == "jpg" && currentExt == "jpeg")) {
+                val stem = if (base.contains('.')) base.substringBeforeLast('.') else base
+                return "$stem.$desiredExt"
+            }
+        }
+        return base
     }
 
     private fun getProfileCookies(url: String): String? {
@@ -573,20 +735,82 @@ class BrowserActivity : AppCompatActivity() {
 
     private inner class DownloadBridge {
         @JavascriptInterface
-        fun saveBase64(dataUrl: String, fileName: String, mimeType: String) {
-            runOnUiThread {
-                saveDataUrlToDevice(
-                    dataUrl,
-                    fileName.ifBlank { "muse_${System.currentTimeMillis()}" },
-                    mimeType.ifBlank { "application/octet-stream" }
+        fun beginDownload(sessionId: String, fileName: String, mimeType: String) {
+            try {
+                val tempFile = File.createTempFile("muse_dl_", ".part", cacheDir)
+                val out = FileOutputStream(tempFile)
+                activeBlobSessions[sessionId] = BlobSession(
+                    fileName = fileName.ifBlank { "muse_${System.currentTimeMillis()}" },
+                    mimeType = mimeType,
+                    tempFile = tempFile,
+                    output = out
                 )
+                runOnUiThread {
+                    Toast.makeText(this@BrowserActivity, "Mengunduh media...", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                onError("Gagal memulai unduhan: ${e.message}")
             }
+        }
+
+        @JavascriptInterface
+        fun appendChunk(sessionId: String, base64Chunk: String) {
+            val session = activeBlobSessions[sessionId] ?: return
+            try {
+                val decoded = Base64.decode(base64Chunk, Base64.DEFAULT)
+                session.output.write(decoded)
+            } catch (e: Exception) {
+                abortDownload(sessionId, "Gagal menulis potongan file: ${e.message}")
+            }
+        }
+
+        @JavascriptInterface
+        fun finishDownload(sessionId: String) {
+            val session = activeBlobSessions.remove(sessionId) ?: return
+            downloadExecutor.execute {
+                try {
+                    session.output.flush()
+                    session.output.close()
+                    val bytes = session.tempFile.readBytes()
+                    session.tempFile.delete()
+                    saveBytesToPublicMedia(bytes, session.fileName, session.mimeType)
+                } catch (e: Exception) {
+                    session.tempFile.delete()
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@BrowserActivity,
+                            "Gagal menyelesaikan unduhan: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun abortDownload(sessionId: String, message: String) {
+            val session = activeBlobSessions.remove(sessionId)
+            try {
+                session?.output?.close()
+            } catch (_: Exception) {
+            }
+            session?.tempFile?.delete()
+            onError(message)
+        }
+
+        @JavascriptInterface
+        fun saveBase64(dataUrl: String, fileName: String, mimeType: String) {
+            saveDataUrlToDevice(
+                dataUrl,
+                fileName.ifBlank { "muse_${System.currentTimeMillis()}" },
+                mimeType.ifBlank { "application/octet-stream" }
+            )
         }
 
         @JavascriptInterface
         fun onError(message: String) {
             runOnUiThread {
-                Toast.makeText(this@BrowserActivity, message, Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@BrowserActivity, message, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -678,6 +902,11 @@ class BrowserActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         flushProfileCookies()
+        for ((_, session) in activeBlobSessions) {
+            try { session.output.close() } catch (_: Exception) {}
+            session.tempFile.delete()
+        }
+        activeBlobSessions.clear()
         downloadExecutor.shutdown()
         binding.webView.stopLoading()
         binding.webView.destroy()
