@@ -1,9 +1,7 @@
 package com.musebox.mobile
 
 import android.annotation.SuppressLint
-import android.app.DownloadManager
 import android.content.ContentValues
-import android.content.Context
 import android.content.Intent
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -26,17 +24,24 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.musebox.mobile.databinding.ActivityBrowserBinding
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 class BrowserActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityBrowserBinding
     private lateinit var repo: ProfileRepository
+
+    private val downloadExecutor = Executors.newSingleThreadExecutor()
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var desktopMode = false
@@ -132,6 +137,28 @@ class BrowserActivity : AppCompatActivity() {
             handleDownload(url, userAgent, contentDisposition, mimeType)
         }
 
+        // Tekan tahan gambar untuk langsung simpan ke Galeri
+        webView.setOnLongClickListener {
+            val hit = webView.hitTestResult
+            if (hit.type == WebView.HitTestResult.IMAGE_TYPE ||
+                hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+            ) {
+                val imgUrl = hit.extra
+                if (!imgUrl.isNullOrBlank()) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Simpan Gambar")
+                        .setMessage("Unduh gambar ini ke Galeri HP?")
+                        .setNegativeButton("Batal", null)
+                        .setPositiveButton("Simpan ke Galeri") { _, _ ->
+                            handleDownload(imgUrl, webView.settings.userAgentString, null, "image/jpeg")
+                        }
+                        .show()
+                    return@setOnLongClickListener true
+                }
+            }
+            false
+        }
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
@@ -139,7 +166,20 @@ class BrowserActivity : AppCompatActivity() {
             ): Boolean {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase().orEmpty()
+                val urlStr = uri.toString()
+
+                if (scheme == "blob" || scheme == "data") {
+                    handleDownload(urlStr, webView.settings.userAgentString, null, null)
+                    return true
+                }
+
                 if (scheme != "http" && scheme != "https") {
+                    return true
+                }
+
+                // Jika link menuju file media/unduhan langsung (termasuk CDN), unduh ke Galeri/Download
+                if (isLikelyDownloadUrl(uri)) {
+                    handleDownload(urlStr, webView.settings.userAgentString, null, null)
                     return true
                 }
 
@@ -163,6 +203,7 @@ class BrowserActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 flushProfileCookies()
+                injectDownloadHelper(view)
             }
         }
 
@@ -201,6 +242,73 @@ class BrowserActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Tunda revokeObjectURL agar blob: URL tidak keburu dihapus sebelum WebView selesai membacanya,
+     * serta tangkap klik link <a download> pada aplikasi web modern.
+     */
+    private fun injectDownloadHelper(view: WebView?) {
+        val script = """
+            (function() {
+              if (window.__museboxDlHooked) return;
+              window.__museboxDlHooked = true;
+
+              var origRevoke = URL.revokeObjectURL;
+              if (origRevoke) {
+                URL.revokeObjectURL = function(u) {
+                  setTimeout(function() {
+                    try { origRevoke.call(URL, u); } catch (e) {}
+                  }, 15000);
+                };
+              }
+
+              document.addEventListener('click', function(ev) {
+                var el = ev.target;
+                while (el && el.tagName !== 'A') el = el.parentElement;
+                if (!el || !el.href) return;
+                if (el.hasAttribute('download') && (el.href.indexOf('blob:') === 0 || el.href.indexOf('data:') === 0)) {
+                  var fname = el.getAttribute('download') || '';
+                  if (el.href.indexOf('data:') === 0 && window.MuseBoxDownloader) {
+                    ev.preventDefault();
+                    window.MuseBoxDownloader.saveBase64(el.href, fname, '');
+                  } else if (el.href.indexOf('blob:') === 0 && window.MuseBoxDownloader) {
+                    ev.preventDefault();
+                    fetch(el.href)
+                      .then(function(r) { return r.blob(); })
+                      .then(function(b) {
+                        var rd = new FileReader();
+                        rd.onloadend = function() {
+                          if (rd.result) window.MuseBoxDownloader.saveBase64(rd.result, fname, b.type || '');
+                        };
+                        rd.readAsDataURL(b);
+                      })
+                      .catch(function() {});
+                  }
+                }
+              }, true);
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(script, null)
+    }
+
+    private fun isLikelyDownloadUrl(uri: Uri): Boolean {
+        val pathLower = (uri.path ?: "").lowercase()
+        val queryLower = (uri.query ?: "").lowercase()
+
+        if (queryLower.contains("response-content-disposition=attachment") ||
+            queryLower.contains("download=1") ||
+            queryLower.contains("download=true")
+        ) {
+            return true
+        }
+
+        val downloadExts = listOf(
+            ".mp4", ".mov", ".webm", ".mkv", ".avi",
+            ".jpg", ".jpeg", ".png", ".webp", ".gif",
+            ".mp3", ".wav", ".m4a", ".zip", ".pdf"
+        )
+        return downloadExts.any { pathLower.endsWith(it) }
+    }
+
     private fun handleDownload(
         url: String,
         userAgent: String,
@@ -237,7 +345,7 @@ class BrowserActivity : AppCompatActivity() {
                     })
                     .catch(function() {
                       if (window.MuseBoxDownloader) {
-                        window.MuseBoxDownloader.onError('Gagal mengunduh file blob');
+                        window.MuseBoxDownloader.onError('Gagal membaca file blob untuk diunduh');
                       }
                     });
                 })();
@@ -246,53 +354,103 @@ class BrowserActivity : AppCompatActivity() {
             return
         }
 
-        try {
-            val request = DownloadManager.Request(Uri.parse(url))
-            request.setMimeType(guessedMime)
+        // Unduh langsung di background thread lalu simpan via MediaStore (dijamin muncul di Galeri!)
+        val cookies = getProfileCookies(url)
+        val referer = binding.webView.url
+        Toast.makeText(this, "Mengunduh $fileName...", Toast.LENGTH_SHORT).show()
 
-            val cookies = getProfileCookies(url)
-            if (!cookies.isNullOrBlank()) {
-                request.addRequestHeader("Cookie", cookies)
+        downloadExecutor.execute {
+            try {
+                val downloaded = downloadHttpBytes(url, userAgent, cookies, referer)
+                val finalMime = resolveMimeType(
+                    downloaded.finalUrl,
+                    downloaded.contentDisposition ?: contentDisposition,
+                    downloaded.contentType ?: guessedMime
+                )
+                val finalName = sanitizeFileName(
+                    URLUtil.guessFileName(
+                        downloaded.finalUrl,
+                        downloaded.contentDisposition ?: contentDisposition,
+                        finalMime
+                    ),
+                    finalMime
+                )
+                saveBytesToPublicMedia(downloaded.bytes, finalName, finalMime)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        "Unduhan gagal: ${e.message ?: "Coba lagi"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
-            if (userAgent.isNotBlank()) {
-                request.addRequestHeader("User-Agent", userAgent)
-            }
-            binding.webView.url?.let { referer ->
-                request.addRequestHeader("Referer", referer)
-            }
-
-            request.setTitle(fileName)
-            request.setDescription("Mengunduh dari MuseBox...")
-            request.setNotificationVisibility(
-                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-            )
-
-            val destinationDir = when {
-                guessedMime.startsWith("image/") -> Environment.DIRECTORY_PICTURES
-                guessedMime.startsWith("video/") -> Environment.DIRECTORY_MOVIES
-                else -> Environment.DIRECTORY_DOWNLOADS
-            }
-            request.setDestinationInExternalPublicDir(destinationDir, "MuseBox/$fileName")
-
-            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            dm.enqueue(request)
-
-            val targetLabel = when (destinationDir) {
-                Environment.DIRECTORY_PICTURES, Environment.DIRECTORY_MOVIES -> "Galeri (MuseBox)"
-                else -> "Download/MuseBox"
-            }
-            Toast.makeText(
-                this,
-                "Mengunduh $fileName ke $targetLabel...",
-                Toast.LENGTH_LONG
-            ).show()
-        } catch (e: Exception) {
-            Toast.makeText(
-                this,
-                "Gagal memulai unduhan: ${e.message}",
-                Toast.LENGTH_LONG
-            ).show()
         }
+    }
+
+    private data class DownloadedFile(
+        val bytes: ByteArray,
+        val finalUrl: String,
+        val contentType: String?,
+        val contentDisposition: String?
+    )
+
+    private fun downloadHttpBytes(
+        startUrl: String,
+        userAgent: String,
+        cookies: String?,
+        referer: String?
+    ): DownloadedFile {
+        var currentUrl = startUrl
+        var redirects = 0
+
+        while (redirects < 6) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 20000
+                readTimeout = 60000
+                requestMethod = "GET"
+                if (userAgent.isNotBlank()) setRequestProperty("User-Agent", userAgent)
+                if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+                if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+            }
+
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw IllegalStateException("Redirect kosong")
+                currentUrl = URL(URL(currentUrl), loc).toString()
+                redirects++
+                continue
+            }
+
+            if (code !in 200..299) {
+                conn.disconnect()
+                throw IllegalStateException("HTTP $code")
+            }
+
+            val contentType = conn.contentType?.substringBefore(';')?.trim()
+            val contentDisposition = conn.getHeaderField("Content-Disposition")
+            val buffer = ByteArrayOutputStream()
+            conn.inputStream.use { input ->
+                val chunk = ByteArray(16 * 1024)
+                while (true) {
+                    val read = input.read(chunk)
+                    if (read <= 0) break
+                    buffer.write(chunk, 0, read)
+                }
+            }
+            conn.disconnect()
+
+            return DownloadedFile(
+                bytes = buffer.toByteArray(),
+                finalUrl = currentUrl,
+                contentType = contentType,
+                contentDisposition = contentDisposition
+            )
+        }
+        throw IllegalStateException("Terlalu banyak redirect")
     }
 
     private fun saveDataUrlToDevice(dataUrl: String, fileName: String, fallbackMime: String) {
@@ -308,7 +466,15 @@ class BrowserActivity : AppCompatActivity() {
             val bytes = Base64.decode(base64Part, Base64.DEFAULT)
             val finalName = sanitizeFileName(fileName, detectedMime)
 
-            saveBytesToPublicMedia(bytes, finalName, detectedMime)
+            downloadExecutor.execute {
+                try {
+                    saveBytesToPublicMedia(bytes, finalName, detectedMime)
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this, "Gagal menyimpan file: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
         } catch (e: Exception) {
             Toast.makeText(this, "Gagal menyimpan file: ${e.message}", Toast.LENGTH_LONG).show()
         }
@@ -345,10 +511,14 @@ class BrowserActivity : AppCompatActivity() {
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 contentResolver.update(uri, values, null, null)
 
-                val destLabel = if (isImage || isVideo) "Galeri (MuseBox)" else "Download/MuseBox"
-                Toast.makeText(this, "Tersimpan di $destLabel: $fileName", Toast.LENGTH_LONG).show()
+                val destLabel = if (isImage || isVideo) "Galeri (album MuseBox)" else "Download/MuseBox"
+                runOnUiThread {
+                    Toast.makeText(this, "Tersimpan di $destLabel: $fileName", Toast.LENGTH_LONG).show()
+                }
             } else {
-                Toast.makeText(this, "Gagal membuat file tujuan", Toast.LENGTH_SHORT).show()
+                runOnUiThread {
+                    Toast.makeText(this, "Gagal membuat file tujuan", Toast.LENGTH_SHORT).show()
+                }
             }
         } else {
             val baseDir = when {
@@ -362,14 +532,16 @@ class BrowserActivity : AppCompatActivity() {
             FileOutputStream(outFile).use { it.write(bytes) }
             MediaScannerConnection.scanFile(this, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
 
-            val destLabel = if (isImage || isVideo) "Galeri (MuseBox)" else "Download/MuseBox"
-            Toast.makeText(this, "Tersimpan di $destLabel: $fileName", Toast.LENGTH_LONG).show()
+            val destLabel = if (isImage || isVideo) "Galeri (album MuseBox)" else "Download/MuseBox"
+            runOnUiThread {
+                Toast.makeText(this, "Tersimpan di $destLabel: $fileName", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
     private fun resolveMimeType(url: String, contentDisposition: String?, mimeType: String?): String {
         if (!mimeType.isNullOrBlank() && mimeType != "application/octet-stream") {
-            return mimeType
+            return mimeType.substringBefore(';').trim()
         }
         val guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType)
         val ext = MimeTypeMap.getFileExtensionFromUrl(guessedName).lowercase()
@@ -381,9 +553,10 @@ class BrowserActivity : AppCompatActivity() {
         val cleaned = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank {
             "muse_${System.currentTimeMillis()}"
         }
-        if (cleaned.contains(".")) return cleaned
+        if (cleaned.contains(".") && !cleaned.endsWith(".bin")) return cleaned
+        val base = cleaned.removeSuffix(".bin")
         val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
-        return if (!ext.isNullOrBlank()) "$cleaned.$ext" else cleaned
+        return if (!ext.isNullOrBlank()) "$base.$ext" else cleaned
     }
 
     private fun getProfileCookies(url: String): String? {
@@ -402,7 +575,11 @@ class BrowserActivity : AppCompatActivity() {
         @JavascriptInterface
         fun saveBase64(dataUrl: String, fileName: String, mimeType: String) {
             runOnUiThread {
-                saveDataUrlToDevice(dataUrl, fileName, mimeType.ifBlank { "application/octet-stream" })
+                saveDataUrlToDevice(
+                    dataUrl,
+                    fileName.ifBlank { "muse_${System.currentTimeMillis()}" },
+                    mimeType.ifBlank { "application/octet-stream" }
+                )
             }
         }
 
@@ -475,7 +652,11 @@ class BrowserActivity : AppCompatActivity() {
             "facebook.com",
             "auth0.com",
             "clerk.accounts.dev",
-            "challenges.cloudflare.com"
+            "challenges.cloudflare.com",
+            "amazonaws.com",
+            "cloudfront.net",
+            "storage.googleapis.com",
+            "r2.cloudflarestorage.com"
         )
         val extraHost = Uri.parse(urlStr).host?.lowercase()
         if (!extraHost.isNullOrBlank() && !domains.contains(extraHost)) {
@@ -497,6 +678,7 @@ class BrowserActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         flushProfileCookies()
+        downloadExecutor.shutdown()
         binding.webView.stopLoading()
         binding.webView.destroy()
         super.onDestroy()
