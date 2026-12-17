@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MuseBox" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">@color/muse_primary</item>
+        <item name="colorPrimaryVariant">@color/muse_primary_dark</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">@color/muse_accent</item>
+        <item name="android:statusBarColor">@color/muse_primary_dark</item>
+        <item name="android:windowBackground">@color/muse_bg</item>
+    </style>
+</resources>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="muse_primary">#4F46E5</color>
+    <color name="muse_primary_dark">#1E1B4B</color>
+    <color name="muse_accent">#F59E0B</color>
+    <color name="muse_success">#16A34A</color>
+    <color name="muse_danger">#DC2626</color>
+    <color name="muse_bg">#F1F5F9</color>
+    <color name="muse_card">#FFFFFF</color>
+    <color name="muse_text">#0F172A</color>
+    <color name="muse_muted">#64748B</color>
+    <color name="muse_border">#E2E8F0</color>
+</resources>
